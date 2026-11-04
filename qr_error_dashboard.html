@@ -168,11 +168,18 @@
   <section id="trendMain" class="trend-main">
     <div class="trend-panel">
       <div class="trend-head">
-        <div><h2>週別 品違い件数の推移</h2><div id="trendPeriod" class="ranking-period"></div></div>
+        <div><h2 id="trendTitle">週別 品違い件数の推移</h2><div id="trendPeriod" class="ranking-period"></div></div>
         <div id="trendSummary" class="trend-summary">品違い 0件 / 照合 0回 / 全体 0.00%</div>
       </div>
-      <div class="trend-scroll"><div id="trendChart" class="trend-chart"></div></div>
-      <div class="trend-legend"><span><b>棒・上段</b> 品違い件数</span><span>中段 エラー発生率</span><span>下段 QR照合回数</span></div>
+      <label for="trendWorker">作業者</label>
+      <select id="trendWorker"><option value="">全作業者</option></select>
+      <div class="ranking-metrics" role="group" aria-label="週別推移の集計軸" style="margin-top:12px">
+        <button class="ranking-metric active" type="button" data-trend-metric="errors" aria-pressed="true">品違い件数</button>
+        <button class="ranking-metric" type="button" data-trend-metric="rate" aria-pressed="false">品違い発生率</button>
+      </div>
+      <div class="trend-scroll"><div id="trendChart" class="trend-chart" role="img" aria-label="週別品違い推移"></div></div>
+      <div id="trendLegend" class="trend-legend"></div>
+      <p class="ranking-period">発生率＝品違い件数 ÷ QR照合回数。今週は途中集計。照合なしの週は「—」。過去の短いバーコード誤読は、未再集計分が含まれる場合があります。</p>
     </div>
   </section>
   <div id="detailModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="detailTitle" aria-hidden="true">
@@ -205,6 +212,8 @@
     let showHidden = false;
     let displayMode = 'daily';
     let rankingMetric = 'errors';
+    let trendWorker = '';
+    let trendMetric = 'errors';
     let subscriptionVersion = 0;
 
     const esc = value => String(value ?? '').replace(/[&<>'"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', "'":'&#39;', '"':'&quot;' })[c]);
@@ -479,7 +488,18 @@
       const firstDate = trendStart();
       const firstMonday = startOfWeek(firstDate);
       if (firstMonday < firstDate) firstMonday.setDate(firstMonday.getDate() + 7);
-      const rows = comparisonStatsSince(firstDate);
+      const allRows = comparisonStatsSince(firstDate).filter(row => row.day <= localDayKey(new Date()));
+      const workers = [...new Set(allRows.map(row => row.worker))].sort((a, b) => a.localeCompare(b, 'ja'));
+      const workerSelect = document.getElementById('trendWorker');
+      workerSelect.innerHTML = '<option value="">全作業者</option>' + workers.map(worker => `<option value="${esc(worker)}">${esc(worker)}</option>`).join('');
+      if (trendWorker && !workers.includes(trendWorker)) {
+        const option = document.createElement('option');
+        option.value = trendWorker;
+        option.textContent = `${trendWorker}（対象データなし）`;
+        workerSelect.append(option);
+      }
+      workerSelect.value = trendWorker;
+      const rows = allRows.filter(row => !trendWorker || row.worker === trendWorker);
       const weeks = [{ start: new Date(firstDate), scans: 0, errors: 0, rate: 0 }];
       for (let cursor = new Date(firstMonday); cursor <= new Date(); cursor.setDate(cursor.getDate() + 7)) {
         weeks.push({ start: new Date(cursor), scans: 0, errors: 0, rate: 0 });
@@ -497,16 +517,24 @@
       const totalScans = weeks.reduce((sum, week) => sum + week.scans, 0);
       const totalErrors = weeks.reduce((sum, week) => sum + week.errors, 0);
       const totalRate = totalScans ? totalErrors / totalScans * 100 : 0;
-      const maxErrors = Math.max(...weeks.map(week => week.errors), 0);
+      const maxValue = Math.max(...weeks.map(week => week[trendMetric]), 0);
       const from = firstDate.toLocaleDateString('ja-JP', { year:'numeric', month:'numeric', day:'numeric' });
       const to = new Date().toLocaleDateString('ja-JP', { year:'numeric', month:'numeric', day:'numeric' });
       setText('trendPeriod', `${from} ～ ${to}（9月1日以降・週単位）`);
-      setText('trendSummary', `品違い ${totalErrors}件 / 照合 ${totalScans}回 / 全体 ${totalRate.toFixed(2)}%`);
+      setText('trendTitle', `${trendWorker || '全作業者'}・週別 品違い${trendMetric === 'rate' ? '発生率' : '件数'}の推移`);
+      setText('trendSummary', `品違い ${totalErrors}件 / 照合 ${totalScans}回 / 発生率 ${totalScans ? totalRate.toFixed(3) + '%' : '—'}`);
+      document.querySelectorAll('[data-trend-metric]').forEach(button => {
+        const active = button.dataset.trendMetric === trendMetric;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+      });
+      setText('trendLegend', trendMetric === 'rate' ? '棒・上段：品違い発生率（%）　中段：品違い件数　下段：QR照合回数' : '棒・上段：品違い件数　中段：品違い発生率（%）　下段：QR照合回数');
       document.getElementById('trendChart').innerHTML = weeks.map(week => {
-        const barHeight = maxErrors && week.errors ? Math.max(8, week.errors / maxErrors * 180) : 0;
+        const barHeight = maxValue && week[trendMetric] ? week[trendMetric] / maxValue * 180 : 0;
         const label = week.start.toLocaleDateString('ja-JP', { month:'numeric', day:'numeric' });
-        const title = `${label}週: 品違い${week.errors}件 / 照合${week.scans}回 / ${week.rate.toFixed(2)}%`;
-        return `<div class="trend-week" title="${esc(title)}"><div class="trend-errors">${week.errors}件</div><div class="trend-bar-space"><div class="trend-bar" style="height:${barHeight}px"></div></div><div class="trend-rate">${week.rate.toFixed(2)}%</div><div class="trend-scans">照合 ${week.scans}回</div><div class="trend-date">${label}週</div></div>`;
+        const rate = week.scans ? `${week.rate.toFixed(3)}%` : '—';
+        const title = `${label}週: 品違い${week.errors}件 / 照合${week.scans}回 / ${rate}`;
+        return `<div class="trend-week" title="${esc(title)}"><div class="trend-errors">${trendMetric === 'rate' ? rate : week.errors + '件'}</div><div class="trend-bar-space"><div class="trend-bar" style="height:${barHeight}px"></div></div><div class="trend-rate">${trendMetric === 'rate' ? week.errors + '件' : rate}</div><div class="trend-scans">照合 ${week.scans}回</div><div class="trend-date">${label}週</div></div>`;
       }).join('');
       requestAnimationFrame(() => {
         const scroll = document.querySelector('.trend-scroll');
@@ -599,6 +627,15 @@
         if (button.dataset.mode !== displayMode) setDisplayMode(button.dataset.mode);
       }));
       document.querySelectorAll('[data-ranking-metric]').forEach(button => button.addEventListener('click', () => setRankingMetric(button.dataset.rankingMetric)));
+      document.getElementById('trendWorker').addEventListener('change', event => {
+        trendWorker = event.target.value;
+        trendMetric = 'rate';
+        renderTrend();
+      });
+      document.querySelectorAll('[data-trend-metric]').forEach(button => button.addEventListener('click', () => {
+        trendMetric = button.dataset.trendMetric;
+        renderTrend();
+      }));
       document.getElementById('eventList').addEventListener('click', event => {
         const target = event.target.closest('[data-event-index]');
         if (target) openDetail(Number(target.dataset.eventIndex));

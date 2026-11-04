@@ -1,0 +1,26 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const html = fs.readFileSync(require('node:path').join(__dirname, '..', 'qr_error_dashboard.html'), 'utf8');
+const script = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map(m => m[1]).find(s => s.includes('function renderTrend()')).replace(/\bstart\(\);\s*$/, '');
+const elements = new Map();
+const element = id => {
+  if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', value: '', append() {}, classList: { toggle() {} } });
+  return elements.get(id);
+};
+const ctx = vm.createContext({ console, Date, Map, Set, document: { getElementById: element, querySelectorAll: () => [], createElement: () => ({}) }, requestAnimationFrame() {} });
+vm.runInContext(script, ctx);
+vm.runInContext(`companyStats.set('a', {'2026-10-26': {a:{workerName:'A',scans:100,errors:2,hiddenErrors:1,hiddenScans:10},b:{workerName:'B',scans:200,errors:4}}}); trendWorker='A'; trendMetric='rate'; renderTrend();`, ctx);
+assert.match(element('trendSummary').textContent, /品違い 1件 \/ 照合 90回 \/ 発生率 1.111%/);
+assert.match(element('trendChart').innerHTML, /1.111%/);
+assert.match(element('trendChart').innerHTML, /—/);
+vm.runInContext(`trendWorker='B';renderTrend();`, ctx);
+assert.match(element('trendSummary').textContent, /品違い 4件 \/ 照合 200回 \/ 発生率 2.000%/);
+vm.runInContext(`trendWorker='';trendMetric='errors';renderTrend();`, ctx);
+assert.match(element('trendSummary').textContent, /品違い 5件 \/ 照合 290回/);
+vm.runInContext(`trendWorker='A';showHidden=true;renderTrend();`, ctx);
+assert.match(element('trendSummary').textContent, /品違い 2件 \/ 照合 100回/);
+vm.runInContext(`selectedCompanyId='absent';renderTrend();`, ctx);
+assert.match(element('trendSummary').textContent, /照合 0回 \/ 発生率 —/);
+assert.equal(element('trendWorker').value, 'A');
+console.log('Worker trend filtering, rates, hidden records, totals and empty states passed.');
