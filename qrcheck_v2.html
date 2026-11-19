@@ -2321,6 +2321,18 @@
   let inputConnectionTimer = null;
   let inputConnectionComposing = false;
   let firebaseQueueFlushing = false;
+  let firebaseConnected = false;
+  let activeLogQuery = null;
+  function canSyncFirebase() {
+    return !!database && firebaseConnected && navigator.onLine !== false;
+  }
+  function awaitFirebaseWrite(promise) {
+    let timer;
+    return Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Firebase response timeout')), 3000);
+    })]).finally(() => clearTimeout(timer));
+  }
+
   let suppressScanInputRefocusUntil = 0;
   let nModeQR2Count = 0;       // 1対Nモード：現QR1に対してOK済みのQR2枚数
   let nModePartNumber = '';    // 1対Nモード：QR1から切り出した品番（固定）
@@ -2672,6 +2684,7 @@
   function _setupConnectionListener() {
     if (!database) return;
     database.ref('.info/connected').on('value', (snapshot) => {
+      firebaseConnected = snapshot.val() === true;
       if (snapshot.val() === true) {
         updateFirebaseStatus('connected', '🟢 Firebase接続中');
         _updateLogsRef();
@@ -2697,7 +2710,9 @@
 
   function setupRealtimeSync() {
     if (!logsRef) return;
-    logsRef.orderByChild('timestamp').limitToLast(100).on('value', (snapshot) => {
+    if (activeLogQuery) activeLogQuery.off('value');
+    activeLogQuery = logsRef.orderByChild('timestamp').limitToLast(100);
+    activeLogQuery.on('value', (snapshot) => {
       const data = snapshot.val();
       if (data) {
         scanLog = Object.entries(data)
@@ -2733,12 +2748,18 @@
   }
 
   function saveFirebaseQueue(queue) {
-    localStorage.setItem(FIREBASE_QUEUE_KEY, JSON.stringify((queue || []).slice(-600)));
+    localStorage.setItem(FIREBASE_QUEUE_KEY, JSON.stringify(queue || []));
     renderOfflineQueueStatus();
   }
 
   function enqueueFirebaseWrite(op) {
     const queue = getFirebaseQueue();
+    // Keep one latest snapshot per session, but never discard individual scan logs.
+    if (op.type === 'orderSessionMerge') {
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (queue[i].type === op.type && queue[i].path === op.path) queue.splice(i, 1);
+      }
+    }
     queue.push({
       id: 'fbq_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
       createdAt: new Date().toISOString(),
@@ -2821,7 +2842,7 @@
   }
 
   async function flushFirebaseQueue() {
-    if (firebaseQueueFlushing || !database) return;
+    if (firebaseQueueFlushing || !canSyncFirebase()) return;
     const queue = getFirebaseQueue();
     if (!queue.length) return;
     firebaseQueueFlushing = true;
@@ -2830,25 +2851,33 @@
       const remaining = [];
       for (const op of queue) {
         try {
+          if (!canSyncFirebase()) throw new Error('Offline');
           const ref = database.ref(op.path);
-          if (op.type === 'push') await ref.push(op.value);
-          else if (op.type === 'set') await ref.set(op.value);
-          else if (op.type === 'update') await ref.update(op.value);
+          if (op.type === 'push') await awaitFirebaseWrite(ref.child(op.id).set(op.value));
+          else if (op.type === 'set') await awaitFirebaseWrite(ref.set(op.value));
+          else if (op.type === 'update') await awaitFirebaseWrite(ref.update(op.value));
           else if (op.type === 'resolutionByLogId') {
-            const matched = await ref.orderByChild('logId').equalTo(op.logId).once('value');
-            await Promise.all(Object.keys(matched.val() || {}).map(key => ref.child(key).update(op.value)));
+            const matched = await awaitFirebaseWrite(ref.orderByChild('logId').equalTo(op.logId).once('value'));
+            const keys = Object.keys(matched.val() || {});
+            if (!keys.length) throw new Error('Resolution source not yet uploaded');
+            await awaitFirebaseWrite(Promise.all(keys.map(key => ref.child(key).update(op.value))));
           }
-          else if (op.type === 'remove') await ref.remove();
-          else if (op.type === 'orderSessionMerge') await ref.transaction(current => mergeQueuedOrderDetailSession(current, op.value));
           else if (op.type === 'dashboardStatsIncrement') await ref.transaction(current => mergeDashboardStatsIncrement(current, op.value));
+          else if (op.type === 'remove') await awaitFirebaseWrite(ref.remove());
+          else if (op.type === 'orderSessionMerge') await awaitFirebaseWrite(ref.transaction(current => mergeQueuedOrderDetailSession(current, op.value)));
         } catch (err) {
-          remaining.push(op);
+          remaining.push(...queue.slice(queue.indexOf(op)));
+          break;
         }
       }
-      saveFirebaseQueue(remaining);
-      if (remaining.length) {
+      // Keep writes added while this batch was awaiting the network.
+      const batchIds = new Set(queue.map(op => op.id));
+      const added = getFirebaseQueue().filter(op => !batchIds.has(op.id));
+      const latestPaths = new Set(added.filter(op => op.type === 'orderSessionMerge').map(op => op.path));
+      saveFirebaseQueue([...remaining.filter(op => op.type !== 'orderSessionMerge' || !latestPaths.has(op.path)), ...added]);
+      if (getFirebaseQueue().length) {
         setSyncBadge('offline');
-        updateFirebaseStatus('disconnected', `📦 未送信 ${remaining.length}件`);
+        updateFirebaseStatus('disconnected', `📦 未送信 ${getFirebaseQueue().length}件`);
       } else {
         setSyncBadge('synced');
         updateFirebaseStatus('connected', '🟢 Firebase接続中');
@@ -2860,8 +2889,8 @@
 
   function queueLogWrite(companyId, logEntry) {
     enqueueFirebaseWrite({
-      type: 'push',
-      path: 'qr_match_logs/' + (companyId || activeCompanyId || 'default'),
+      type: 'set',
+      path: 'qr_match_logs/' + (companyId || activeCompanyId || 'default') + '/' + logEntry.logId,
       value: logEntry
     });
   }
@@ -3182,21 +3211,10 @@
   function saveLogToFirebase(logEntry) {
     enrichLogEntry(logEntry);
     const companyId = activeCompanyId || 'default';
-    if (!logsRef) {
-      queueLogWrite(companyId, logEntry);
-      queueDashboardStatsIncrement(companyId, logEntry);
-      return;
-    }
-    const entryRef = logsRef.push();
-    logEntry.firebaseKey = entryRef.key;
-    entryRef.set(logEntry).then(() => saveDashboardStatsIncrement(companyId, logEntry).catch(err => {
-      console.error('集計保存エラー:', err);
-      queueDashboardStatsIncrement(companyId, logEntry);
-    })).catch(err => {
-      console.error('Firebase保存エラー:', err);
-      queueLogWrite(companyId, logEntry);
-      queueDashboardStatsIncrement(companyId, logEntry);
-    });
+    logEntry.firebaseKey = logEntry.logId;
+    queueLogWrite(companyId, logEntry);
+    queueDashboardStatsIncrement(companyId, logEntry);
+    flushFirebaseQueue();
   }
 
   function saveOrderDetailReadLog(status, qr, parsed, note) {
@@ -3473,6 +3491,7 @@
     orderDetailRef.on('value', snapshot => {
       const data = snapshot.val();
       if (!data) return;
+      if (getFirebaseQueue().some(op => op.type === 'orderSessionMerge' && op.path === 'qr_match_companies/order_detail_sessions/' + (activeCompanyId || 'default') + '/' + sessionId)) return;
       orderDetailSession = normalizeOrderDetailSessionData(data, sessionId);
       orderDetailSyncReady = true;
       saveOrderDetailSession();
@@ -3483,13 +3502,14 @@
 
   function upsertOrderDetailSessionToFirebase(session, parsedToMerge = null) {
     const root = getOrderDetailSessionsRef();
-    if (!root || !session.sessionId) {
+    queueOrderDetailSessionWrite(session);
+    if (!root || !canSyncFirebase() || !session.sessionId) {
       queueOrderDetailSessionWrite(session);
       return Promise.resolve(session);
     }
     const ref = root.child(session.sessionId);
     const now = new Date().toISOString();
-    return ref.transaction(current => {
+    return awaitFirebaseWrite(ref.transaction(current => {
       if (current) {
         const existing = normalizeOrderDetailSessionData(current, session.sessionId);
         const merged = parsedToMerge ? mergeParsedOrderDetail(existing, parsedToMerge).session : existing;
@@ -3513,7 +3533,7 @@
         createdAt: now,
         updatedAt: now
       };
-    }).then(result => {
+    })).then(result => {
       const data = result.snapshot && result.snapshot.val();
       if (data) orderDetailSession = normalizeOrderDetailSessionData(data, session.sessionId);
       subscribeOrderDetailSession(session.sessionId);
@@ -3556,6 +3576,12 @@
     });
     window.addEventListener('focus', () => focusScanInputSoon());
     window.addEventListener('online', () => flushFirebaseQueue());
+    window.addEventListener('offline', () => {
+      firebaseConnected = false;
+      setSyncBadge('offline');
+      updateFirebaseStatus('disconnected', 'オフライン・端末に保存して作業継続');
+    });
+    setInterval(() => flushFirebaseQueue(), 15000);
     setInterval(() => focusScanInputSoon(), 1200);
   }
 
@@ -6849,10 +6875,10 @@
 
     const beforeReset = normalizeOrderDetailSessionData(orderDetailSession, orderDetailSession.sessionId);
     const root = getOrderDetailSessionsRef();
-    if (root && orderDetailSession.sessionId) {
+    if (root && canSyncFirebase() && orderDetailSession.sessionId) {
       try {
         const ref = root.child(orderDetailSession.sessionId);
-        const tx = await ref.transaction(current => resetOrderDetailSessionData(current || orderDetailSession));
+        const tx = await awaitFirebaseWrite(ref.transaction(current => resetOrderDetailSessionData(current || orderDetailSession)));
         const data = tx.snapshot && tx.snapshot.val();
         if (!data) throw new Error('reset result is empty');
         orderDetailSession = normalizeOrderDetailSessionData(data, orderDetailSession.sessionId);
@@ -7257,7 +7283,7 @@
       return { active: true, ok: true, completed, note: `明細OK: ${line.partNo} ${line.scanned}/${line.requiredBoxes}` };
     };
 
-    if (!database || !orderDetailSession.sessionId) {
+    if (!canSyncFirebase() || !orderDetailSession.sessionId || getFirebaseQueue().some(op => op.type === 'orderSessionMerge' && op.path.endsWith('/' + orderDetailSession.sessionId))) {
       const result = localCheck(orderDetailSession);
       saveOrderDetailSession();
       renderOrderDetailPanel();
@@ -7277,7 +7303,7 @@
     let txResult = { active: true, ok: false, note: '明細同期エラー' };
     const ref = root.child(orderDetailSession.sessionId);
     try {
-      const tx = await ref.transaction(current => {
+      const tx = await awaitFirebaseWrite(ref.transaction(current => {
         if (!current) {
           current = orderDetailSession;
         }
@@ -7285,7 +7311,7 @@
         txResult = localCheck(session);
         if (!txResult.ok) return current;
         return session;
-      });
+      }));
       const data = tx.snapshot && tx.snapshot.val();
       if (data) {
         orderDetailSession = normalizeOrderDetailSessionData(data, orderDetailSession.sessionId);
@@ -7955,4 +7981,9 @@
   </div>
 
 </body>
+<script>
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('./qrcheck-offline-sw.js').catch(error => console.warn('Offline cache unavailable', error));
+  }
+</script>
 </html>

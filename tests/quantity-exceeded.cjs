@@ -11,6 +11,7 @@ function extract(name) {
 }
 const elements = new Map();
 const c = {
+  canSyncFirebase: () => false,
   settings: { scanMode: '1to1' }, database: null, terminalInputMode: 'hid',
   canonicalPart: s => s, normalizeQR: s => s, hashString: s => s,
   isInternalKanbanMode: () => false, orderLinePartValues: l => [l.partNo],
