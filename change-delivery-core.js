@@ -18,8 +18,9 @@
       const index=(item.workflowDepartments||[]).indexOf('物流G');
       if(index>=0)checks=(index===item.workflowIndex?item:item.workflowSteps?.['step_'+index])?.checklistItems||[];
     }else if(item.department==='物流G')checks=item.checklistItems||[];
+    const additional=(Array.isArray(item.additionalDepartmentInstructions)?item.additionalDepartmentInstructions:[]).filter(x=>x.department==='物流G').flatMap(x=>Array.isArray(x.instructions)?x.instructions:[]).filter(x=>typeof x==='string');
     const selected=(Array.isArray(item.logisticsInstructionSelections)?item.logisticsInstructionSelections:[]).filter(x=>logisticsPresets.includes(x));
-    return [...new Set([...checks.map(x=>String(x.label||'').trim()).filter(Boolean),...selected])];
+    return [...new Set([...checks.map(x=>String(x.label||'').trim()).filter(Boolean),...additional.map(x=>x.trim()).filter(Boolean),...selected])];
   }
   function canceled(item){return item.switchStatus==='canceled'||item.switchState==='canceled'||Boolean(item.canceledAt);}
   function firstDeliveryPatch(item,event,stamp){
