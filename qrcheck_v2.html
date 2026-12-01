@@ -2227,8 +2227,11 @@
     </div>
   </div>
 
+<script src="change-delivery-core.js?v=20261201"></script>
+<script src="qr-change-delivery.js?v=20261201"></script>
 <script>
   const params = new URLSearchParams(location.search);
+  const changeDeliveryBridge=typeof createChangeDeliveryBridge==='function'?createChangeDeliveryBridge({context:()=>({companyId:activeCompanyId,session:orderDetailSession,step:currentStep,betweenBoxes:currentStep===1||(settings.scanMode==='1toN'&&currentStep===2&&!value2),matching:matchInProgress,worker:getCurrentWorkerName()}),equivalent:partsEquivalent,focus:()=>restoreScanInputFocusNow()}):{intercept(raw){if(String(raw).startsWith('MIYAMA-CP:')){showWorkflowScanError('切替管理を読み込めません','通信を確認して画面を更新してください。');return true;}return false;},beforeMatch(){return null;},matched(){}};
   const MODE = (params.get('mode') || '').toLowerCase();
   const SCAN_ONLY = MODE === 'scanonly';
   // ?company=<companyId> が指定された場合はその会社に固定（一般ユーザーは切替不可）
@@ -3851,6 +3854,7 @@
       return;
     }
     touchOperatorActivity();
+    if(changeDeliveryBridge.intercept(decoded)){clearScannerBuffer();return;}
     if (orderDetailAwaiting) {
       handleOrderDetailScan(decoded, rawDetailQR).catch(err => {
         console.error('Order detail scan error:', err);
@@ -7372,6 +7376,9 @@
 
     // ② 重複チェック
     // 客先モードではQR1=QR2、および同じ明細内での使い回しを検出する。
+    let changeDeliveryMeta=null;
+    try{changeDeliveryMeta=changeDeliveryBridge.beforeMatch(partNumber);}
+    catch(error){matchInProgress=false;changeDeliveryBridge.matched(false);showWorkflowScanError('切替便を特定できません',error.message);return;}
     const preDupType = isDuplicateToday(v1, v2); // null / 'vs'
     const orderCheck = (isQROK && !preDupType) ? await checkOrderDetailMatch(partNumber, v1, v2) : { active: false, ok: true, note: '' };
 
@@ -7379,6 +7386,7 @@
     // その箱は最初の読み取りで計上済みなので、エラーにもカウントにもせず、OK音だけ返して流す。
     // (1回目QRが違う「組み合わせ違い」は現物確認が要るので、従来どおりエラーにする)
     if (orderCheck.duplicate && orderCheck.dupSamePair === true) {
+      changeDeliveryBridge.matched(false);
       playSound('ok');
       if (settings.scanMode === '1toN') { value2 = ''; currentStep = 2; }
       else { value1 = ''; value2 = ''; currentStep = 1; }
@@ -7430,6 +7438,7 @@
       // true=1回目QRも同一(同じ箱の再読込) / false=1回目QRは別 / null=判定材料なし
       dupSamePair: orderCheck.duplicate ? (orderCheck.dupSamePair === undefined ? null : orderCheck.dupSamePair) : null
     };
+    changeDeliveryBridge.matched(isOK && !orderCheck.excluded,logEntry,changeDeliveryMeta);
     appendScanLog(logEntry);
     if (orderJustCompleted) {
       const completeLoggedAt = new Date().toISOString();
