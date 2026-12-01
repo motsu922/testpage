@@ -29,10 +29,10 @@ function setup(item){
 }
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 (async()=>{
-  const item={deliveryTrackingEnabled:true,deliveryNotificationTargets:['工程変更'],serialNo:'123',department:'物流G',checklistItems:[{label:'明示添付'}],logisticsInstruction:'初回便でサンプル提出'};
+  const item={deliveryTrackingEnabled:true,deliveryNotificationTargets:['工程変更'],serialNo:'123',department:'物流G',checklistItems:[{label:'明示添付'}],logisticsInstructionSelections:['明示添付','エフ添付','品質へ連絡'],logisticsInstruction:'初回便でサンプル提出'};
   let t=setup(item);
   assert.equal(t.bridge.intercept('MIYAMA-CP:1:abc'),true);assert.equal(t.bridge.intercept('KANBAN'),true);
-  await turn();assert.match(t.elements['[data-content]'].textContent,/明示添付/);assert.match(t.elements['[data-content]'].textContent,/初回便でサンプル提出/);
+  await turn();assert.match(t.elements['[data-content]'].textContent,/明示添付/);assert.match(t.elements['[data-content]'].textContent,/エフ添付/);assert.match(t.elements['[data-content]'].textContent,/品質へ連絡/);assert.equal(t.elements['[data-content]'].textContent.match(/明示添付/g).length,1);assert.match(t.elements['[data-content]'].textContent,/初回便でサンプル提出/);
   assert.equal(t.bridge.intercept('KANBAN'),true);t.elements['[data-confirm]'].onclick();assert.equal(t.bridge.intercept('KANBAN'),false);
   let meta=t.bridge.beforeMatch('P'),log={timestamp:'2026-12-01T01:00:00Z'};
   t.bridge.matched(true,log,meta);await turn();assert.equal(t.updates.length,1);assert.equal(log.changepointId,'abc');assert.equal(t.updates[0].deliverySwitch.deliveryBin,'1');
