@@ -19,8 +19,19 @@
     return {deliveryDate:m.deliveryDate,deliveryBin:String(m.deliveryBin),destinationCode:String(m.destinationCode||''),receivingCode:String(m.receivingCode||''),orderNo:[...new Set(values.map(m=>String(m.orderNo||'')))].join(',').slice(0,200)};
   }
   if(typeof module==='object'&&module.exports){module.exports={deliveryForPart};return;}
+  const articlePart=value=>String(value||'').normalize('NFKC').toUpperCase().replace(/\s/g,'').replace(/[‐‑‒–—−ー]/g,'-').replace(/-00$/,'').replace(/-/g,'');
+  function released(item){
+    const a=item.firstArticle;
+    return a?.v===1 && a.phase==='released' && a.serial===item.serialNo && a.make?.lotHash && a.qc?.who && a.ship?.who && a.qc.who!==a.ship.who;
+  }
+  async function articleMatches(item,value){
+    const a=item.firstArticle;
+    if(!released(item)||!value)return false;
+    const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(a.salt+'|part|'+articlePart(value)));
+    return Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('')===a.partHash;
+  }
   root.createChangeDeliveryBridge=function(options){
-    let pending=null,loading=false,confirmed=false,revision=0,flushing=false,clientPromise=null,volatileEvent=null;
+    let blocked=false,pending=null,loading=false,confirmed=false,revision=0,flushing=false,clientPromise=null,volatileEvent=null;
     const key='qrcheck_change_delivery_outbox_v1_';
     const section=document.createElement('section');section.hidden=true;section.id='changeDeliveryPanel';
     section.style.cssText='margin:10px 0;padding:12px;border:2px solid #b27700;border-radius:6px;background:#fff9df;color:#191919;overflow-wrap:anywhere;';
@@ -28,7 +39,7 @@
     const anchor=document.getElementById('scanStateBanner');anchor.before(section);
     const content=section.querySelector('[data-content]'),status=section.querySelector('[data-status]'),confirm=section.querySelector('[data-confirm]'),cancel=section.querySelector('[data-cancel]');
     function message(text){section.hidden=false;status.textContent=text;}
-    function clear(text){revision++;pending=null;confirmed=false;loading=false;confirm.hidden=true;cancel.hidden=true;if(text)message(text);}
+    function clear(text){blocked=false;revision++;pending=null;confirmed=false;loading=false;confirm.hidden=true;cancel.hidden=true;if(text)message(text);}
     function queue(){
       const rows=[];
       for(let i=0;i<localStorage.length;i++){
@@ -57,20 +68,34 @@
       if(ctx.companyId!=='cmp_mn4ei4sttmc5'){message('この変化点QRはミヤマの会社設定で読み取ってください。');return;}
       if(loading||pending||volatileEvent){message('現在の紐付けを解除してから別の変化点QRを読み取ってください。');return;}
       if(!ctx.companyId||!ctx.session.sessionId||!ctx.session.lines.length||!ctx.betweenBoxes||ctx.matching){message('対象便の明細を読み込み、次の箱のかんばんを読む前に変化点QRを読み取ってください。');return;}
-      loading=true;const token=++revision;confirmed=false;confirm.hidden=true;cancel.hidden=false;content.textContent='';message('変化点を読み込み中');
+      blocked=id.startsWith('tr_');loading=true;const token=++revision;confirmed=false;confirm.hidden=true;cancel.hidden=false;content.textContent='';message('変化点を読み込み中');
       try{
-        const sdk=await client(),snap=await sdk.getDoc(sdk.doc(sdk.db,'changepoints',id));
+        const sdk=await client(),snap=await (blocked?sdk.getDocFromServer:sdk.getDoc)(sdk.doc(sdk.db,'changepoints',id));
         if(token!==revision)return;
         if(!snap.exists())throw Error('変化点が見つかりません。');
         const item=snap.data();
         if(item.deliveryTrackingEnabled!==true)throw Error('この変化点は切替管理が不要です。');
         if(ChangeDelivery.canceled(item))throw Error('取消済みの変化点です。');
+        let verifiedPart='';
+        if(blocked||item.firstArticle){
+          blocked=true;
+          if(!released(item))throw Error('出荷保留。変化点管理ボードの「初品エフ照合」で品管・製造・物流Gの照合を完了してください。');
+          const codes=[...new Set(ctx.session.lines.filter(l=>!l.excluded).flatMap(l=>[l.partNo,l.altPartNo]).filter(Boolean).map(articlePart))];
+          const matches=await Promise.all(codes.map(code=>articleMatches(item,code)));
+          if(token!==revision)return;
+          verifiedPart=codes[matches.indexOf(true)];
+          if(!verifiedPart)throw Error('出荷保留。工変初品の品番と一致する納入明細がありません。');
+        }
         const now=options.context();if(now.companyId!==ctx.companyId||now.session.sessionId!==ctx.session.sessionId)throw Error('納入明細が変更されました。QRを読み直してください。');
-        pending={id,item,companyId:ctx.companyId,sessionId:ctx.session.sessionId};
+        blocked=false;pending={id,item,verifiedPart,companyId:ctx.companyId,sessionId:ctx.session.sessionId};
         const checks=ChangeDelivery.instructions(item);
         content.textContent=[`整理No. ${item.serialNo||'-'} / ${item.lineName||'-'}`,`変化点：${item.content||'-'}`,'',...checks.map((x,i)=>`${i+1}. ${x}`),item.logisticsInstruction||(!checks.length?'物流Gへの指示なし':''),item.deliverySwitch?`切替便は登録済み：${item.deliverySwitch.deliveryDate} / ${item.deliverySwitch.deliveryBin}便`:''].filter(x=>x!=='').join('\n');
         confirm.hidden=false;message('対象の製品箱・整理No.と指示内容を確認してください。');
-      }catch(error){clear(error.message||'読込に失敗しました。');}
+      }catch(error){
+        if(token!==revision)return;
+        if(blocked){message(error.message+' 対象箱を隔離し、確認後に〇初QRを再読取してください。');return;}
+        clear(error.message||'読込に失敗しました。');
+      }
       finally{if(token===revision)loading=false;}
     }
     confirm.onclick=()=>{if(!pending)return;confirmed=true;confirm.hidden=true;message('この箱の通常照合OKで切替便を記録します。');options.focus();};
@@ -89,6 +114,10 @@
             skipped='';
             if(!snap.exists()){skipped='対象が削除されたため切替便の送信を取り消しました。';return;}
             if(snap.data().deliveryTrackingEnabled!==true||ChangeDelivery.canceled(snap.data())){skipped='切替管理が不要、または取消済みのため切替便の送信を取り消しました。';return;}
+            if((event.changepointId.startsWith('tr_')||snap.data().firstArticle)&&
+              (!await articleMatches(snap.data(),event.partNumber)||event.articleRevision!==snap.data().firstArticle.rev)){
+              skipped='出荷保留。工変初品の照合状態・品番が一致しないため切替便を記録しませんでした。';return;
+            }
             const patch=ChangeDelivery.firstDeliveryPatch(snap.data(),event,sdk.serverTimestamp());
             if(patch)tx.update(ref,patch);
             first=patch?event:snap.data().deliverySwitch;
@@ -103,6 +132,7 @@
     return {
       intercept(raw){
         if(String(raw).trim().startsWith('MIYAMA-CP:')){load(raw);return true;}
+        if(blocked){message('出荷保留。対象箱を隔離し、初品エフ照合後に〇初QRを読み直してください。');return true;}
         if(loading||pending&&!confirmed||volatileEvent){message('変化点の確認・未送信記録の保存を完了してください。');return true;}
         if(pending){const c=options.context();if(c.companyId!==pending.companyId||c.session.sessionId!==pending.sessionId){clear('明細が変わったため紐付けを解除しました。変化点QRを読み直してください。');return true;}}
         return false;
@@ -111,7 +141,8 @@
         if(!pending)return null;
         const c=options.context();
         if(!confirmed||pending.companyId!==c.companyId||pending.sessionId!==c.session.sessionId)throw Error('変化点QRを読み直してください。');
-        return {...deliveryForPart(c.session,partNumber,options.equivalent),changepointId:pending.id,companyId:c.companyId,sessionId:c.session.sessionId,worker:c.worker,partNumber,serialNo:String(pending.item.serialNo||'')};
+        if(pending.verifiedPart&&articlePart(partNumber)!==pending.verifiedPart)throw Error('出荷保留。〇初QRと現品の品番が異なります。');
+        return {...deliveryForPart(c.session,partNumber,options.equivalent),...(pending.verifiedPart?{articleRevision:pending.item.firstArticle.rev}:{}),changepointId:pending.id,companyId:c.companyId,sessionId:c.session.sessionId,worker:c.worker,partNumber,serialNo:String(pending.item.serialNo||'')};
       },
       matched(ok,logEntry,meta){
         if(!pending)return;

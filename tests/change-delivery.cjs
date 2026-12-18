@@ -22,7 +22,8 @@ function setup(item){
   let src=fs.readFileSync(__dirname+'/../qr-change-delivery.js','utf8');
   const start=src.indexOf('    async function client(){'),end=src.indexOf('    async function load(raw){',start);
   src=src.slice(0,start)+'    async function client(){return testSdk;}\n'+src.slice(end);
-  const ctx={ChangeDelivery:core,console,document:doc,testSdk:sdk,navigator:{onLine:true},crypto:{randomUUID:()=>`event${events.push(1)}`},localStorage:{get length(){return storage.size;},key:i=>[...storage.keys()][i],getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},setInterval:fn=>callbacks.interval=fn,window:{addEventListener:(name,fn)=>callbacks[name]=fn}};
+  sdk.getDocFromServer=sdk.getDoc;
+  const ctx={ChangeDelivery:core,console,document:doc,testSdk:sdk,navigator:{onLine:true},TextEncoder,crypto:{subtle:require('node:crypto').webcrypto.subtle,randomUUID:()=>`event${events.push(1)}`},localStorage:{get length(){return storage.size;},key:i=>[...storage.keys()][i],getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},setInterval:fn=>callbacks.interval=fn,window:{addEventListener:(name,fn)=>callbacks[name]=fn}};
   vm.createContext(ctx);vm.runInContext(src,ctx);
   const bridge=ctx.createChangeDeliveryBridge({context:()=>env,equivalent:eq,focus(){}});
   return {ctx,bridge,elements,env,storage,updates,callbacks,setLive:x=>live=x};
@@ -43,5 +44,20 @@ const turn=()=>new Promise(resolve=>setImmediate(resolve));
   t=setup(item);t.bridge.intercept('MIYAMA-CP:1:abc');await turn();t.elements['[data-confirm]'].onclick();t.ctx.navigator.onLine=false;log={timestamp:'2026-12-01T01:00:00Z'};t.bridge.matched(true,log,t.bridge.beforeMatch('P'));await turn();assert.equal(t.updates.length,0);assert.equal(t.storage.size,1);t.ctx.navigator.onLine=true;await t.callbacks.online();assert.equal(t.updates.length,1);
   t=setup(item);t.bridge.intercept('MIYAMA-CP:1:abc');await turn();t.elements['[data-confirm]'].onclick();t.ctx.navigator.onLine=false;t.bridge.matched(true,{timestamp:'2026-12-01T01:00:00Z'},t.bridge.beforeMatch('P'));t.setLive({...item,deliveryTrackingEnabled:false});t.ctx.navigator.onLine=true;await t.callbacks.online();assert.equal(t.updates.length,0);assert.equal(t.storage.size,0,'disabled pending delivery discarded, never sent after future re-enable');
   t=setup(item);t.env.companyId='other';t.bridge.intercept('MIYAMA-CP:1:abc');await turn();assert.match(t.elements['[data-status]'].textContent,/ミヤマ/);assert.equal(t.updates.length,0);
+  const hash=require('node:crypto').createHash('sha256').update('test|part|P').digest('hex');
+  const fa={v:1,phase:'released',serial:'123',rev:3,salt:'test',partHash:hash,make:{lotHash:'l'},qc:{who:'a'},ship:{who:'b'}};
+  const waitForCheck=async x=>{for(let i=0;i<60&&x.elements['[data-status]'].textContent==='変化点を読み込み中';i++)await new Promise(r=>setTimeout(r,5));};
+  for(const firstArticle of [{...fa,phase:'hold'},{...fa,partHash:'mismatch'},{...fa,ship:{who:'a'}},null]){
+    t=setup({...item,firstArticle});t.bridge.intercept('MIYAMA-CP:1:tr_test');await waitForCheck(t);
+    assert.match(t.elements['[data-status]'].textContent,/出荷保留/);assert(t.bridge.intercept('KANBAN'));assert.equal(t.updates.length,0);
+  }
+  for(const hold of [false,true]){
+    t=setup({...item,firstArticle:fa});t.bridge.intercept('MIYAMA-CP:1:tr_test');await waitForCheck(t);
+    t.elements['[data-confirm]'].onclick();assert.throws(()=>t.bridge.beforeMatch('OTHER'),/出荷保留/);
+    const meta=t.bridge.beforeMatch('P');assert.equal(meta.articleRevision,3);t.ctx.navigator.onLine=false;
+    t.bridge.matched(true,{timestamp:'2026-12-01T01:00:00Z'},meta);
+    if(hold)t.setLive({...item,firstArticle:{...fa,phase:'hold'}});
+    t.ctx.navigator.onLine=true;await t.callbacks.online();assert.equal(t.updates.length,hold?0:1);
+  }
   console.log('PASS QR delivery: exact detail/date/bin, ambiguous/missing blocked, instructions, confirm-before-scan, first-wins, history, disabled/NG/company/session isolation, offline retry.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
