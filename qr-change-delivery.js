@@ -20,9 +20,15 @@
   }
   if(typeof module==='object'&&module.exports){module.exports={deliveryForPart};return;}
   const articlePart=value=>String(value||'').normalize('NFKC').toUpperCase().replace(/\s/g,'').replace(/[‐‑‒–—−ー]/g,'-').replace(/-00$/,'').replace(/-/g,'');
+  // Older records may still be waiting for a second scan after a successful QC check.
+  function complete(a){
+    if(a?.v!==1||!['waiting','released'].includes(a.phase)||!a.qc?.who)return false;
+    if(a.ship)return a.phase==='released'&&!!a.make?.lotHash&&!!a.ship.who&&a.ship.who!==a.qc.who;
+    return !!a.qc.at&&Array.isArray(a.history)&&a.history.some(e=>
+      e.role==='qc'&&e.result==='OK'&&e.who===a.qc.who&&e.at===a.qc.at);
+  }
   function released(item){
-    const a=item.firstArticle;
-    return a?.v===1 && a.phase==='released' && a.serial===item.serialNo && a.make?.lotHash && a.qc?.who && a.ship?.who && a.qc.who!==a.ship.who;
+    return complete(item.firstArticle)&&item.firstArticle.serial===item.serialNo;
   }
   async function articleMatches(item,value){
     const a=item.firstArticle;
@@ -79,7 +85,7 @@
         let verifiedPart='';
         if(blocked||item.firstArticle){
           blocked=true;
-          if(!released(item))throw Error('出荷保留。変化点管理ボードの「初品エフ照合」で品管・製造・物流Gの照合を完了してください。');
+          if(!released(item))throw Error('出荷保留。変化点管理ボードの「初品エフ照合」で品管の工変No.照合を完了してください。');
           const codes=[...new Set(ctx.session.lines.filter(l=>!l.excluded).flatMap(l=>[l.partNo,l.altPartNo]).filter(Boolean).map(articlePart))];
           const matches=await Promise.all(codes.map(code=>articleMatches(item,code)));
           if(token!==revision)return;

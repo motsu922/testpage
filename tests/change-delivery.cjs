@@ -51,6 +51,21 @@ const turn=()=>new Promise(resolve=>setImmediate(resolve));
     t=setup({...item,firstArticle});t.bridge.intercept('MIYAMA-CP:1:tr_test');await waitForCheck(t);
     assert.match(t.elements['[data-status]'].textContent,/出荷保留/);assert(t.bridge.intercept('KANBAN'));assert.equal(t.updates.length,0);
   }
+  const qcOnly={v:1,serial:'123',rev:1,salt:'test',partHash:hash,qc:{who:'a',at:'time'},history:[{role:'qc',result:'OK',at:'time',who:'a'}]};
+  for(const phase of ['released','waiting']){
+    t=setup({...item,firstArticle:{...qcOnly,phase}});t.bridge.intercept('MIYAMA-CP:1:tr_test');await waitForCheck(t);
+    assert(!t.elements['[data-confirm]'].hidden);t.elements['[data-confirm]'].onclick();
+    assert.throws(()=>t.bridge.beforeMatch('OTHER'),/出荷保留/);
+    const meta=t.bridge.beforeMatch('P');assert.equal(meta.articleRevision,1);
+    t.bridge.matched(true,{timestamp:'2026-12-01T01:00:00Z'},meta);await turn();
+    for(let i=0;i<50&&!t.updates.length;i++)await new Promise(r=>setTimeout(r,5));
+    assert.equal(t.updates.length,1);
+  }
+  for(const bad of [{phase:'hold'},{serial:'other'},{qc:null},{history:[]},{history:[{...qcOnly.history[0],result:'工変No.不一致'}]}]){
+    t=setup({...item,firstArticle:{...qcOnly,phase:'released',...bad}});t.bridge.intercept('MIYAMA-CP:1:tr_test');await waitForCheck(t);
+    assert.match(t.elements['[data-status]'].textContent,/出荷保留/);
+    assert.equal(t.updates.length,0);
+  }
   for(const hold of [false,true]){
     t=setup({...item,firstArticle:fa});t.bridge.intercept('MIYAMA-CP:1:tr_test');await waitForCheck(t);
     t.elements['[data-confirm]'].onclick();assert.throws(()=>t.bridge.beforeMatch('OTHER'),/出荷保留/);
